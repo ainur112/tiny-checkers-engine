@@ -28,8 +28,8 @@ CEN = [min(s // 4, 7 - s // 4) + min(2 * (s % 4) + s // 4 % 2, 7 - 2 * (s % 4) -
        for s in R(32)]
 PST = [0] * 64
 for s in R(32):
-    PST[s] = 4 * (s // 4) + 3 * CEN[s] - 6 * (s // 4 == 0)
-    PST[32 + s] = 4 * (7 - s // 4) + 3 * CEN[s] - 6 * (s // 4 == 7)
+    PST[s] = 4 * (s // 4) + 3 * CEN[s] + (6 if s < 4 else 0)
+    PST[32 + s] = 4 * (7 - s // 4) + 3 * CEN[s] + (6 if s > 27 else 0)
 KPST = [18 * CEN[s] for s in R(32)]
 KPST[3] = KPST[28] = KPST[7] = KPST[24] = 46
 
@@ -98,7 +98,7 @@ def kingdist(s):
 
 MB = [100 + x for x in PST[:32]]
 MW = [100 + x for x in PST[32:]]
-KB = [165 + x for x in KPST]
+KB = [130 + x for x in KPST]
 KD = [kingdist(s) for s in R(32)]
 STEPM = [[T[s][d][0] for d in (0, 1)] for s in R(32)]
 STEPW = [[T[s][d][0] for d in (2, 3)] for s in R(32)]
@@ -110,12 +110,13 @@ def ev(b, p):
     t = 0
     n = 0
     kd = 0
-    kb = kw = 0
+    kb = kw = km = wm = 0
     for s in R(32):
         v = b[s]
         if v:
             n += 1
             if v == 1:
+                km = 1
                 t += MB[s]
                 for o in STEPM[s]:
                     if o >= 0 and b[o] == 0:
@@ -127,6 +128,7 @@ def ev(b, p):
                     if o >= 0 and b[o] == 0:
                         t += 3
             elif v == -1:
+                wm = 1
                 t -= MW[s]
                 for o in STEPW[s]:
                     if o >= 0 and b[o] == 0:
@@ -138,14 +140,21 @@ def ev(b, p):
                     if o >= 0 and b[o] == 0:
                         t -= 3
     t += t * (24 - n) // 112
-    if 0 and n <= 10 and kb and kw:
-        for s in R(32):
-            v = b[s]
-            if v == 2:
-                kd -= KD[s]
-            elif v == -2:
-                kd += KD[s]
-        t += kd * 6
+    if kw and not wm:
+        ek = [s for s in R(32) if b[s] == -2]
+        ok = [s for s in R(32) if b[s] == 2]
+        if ek and ok:
+            e = ek[0]
+            d = 9
+            for k in ok:
+                x = abs(k // 4 - e // 4) + abs(2 * (k % 4) + k // 4 % 2 - 2 * (e % 4) - e // 4 % 2)
+                d = min(d, x)
+            t += 10 * (8 - d) + 6 * (14 - KD[e])
+    elif wm and kw and not km and not kb:
+        em = [s for s in R(32) if b[s] == 2]
+        if em:
+            e = em[0]
+            t -= 10 * KD[e]
     return t * p
 
 
@@ -174,17 +183,22 @@ def sr(b, p, d, a, be, nc, pl):
         return ev(b, p)
     tm = None
     if d > 0:
-        key = (tuple(b), p)
+        key = (tuple(b), p, nc)
         h = TT.get(key)
         if h:
             tm = h[3]
             if h[0] >= d:
+                v = h[2]
+                if v > MATE - 200:
+                    v += pl
+                elif v < -MATE + 200:
+                    v -= pl
                 if h[1] == 0:
-                    return h[2]
-                if h[1] == 1 and h[2] >= be:
-                    return h[2]
-                if h[1] == 2 and h[2] <= a:
-                    return h[2]
+                    return v
+                if h[1] == 1 and v >= be:
+                    return v
+                if h[1] == 2 and v <= a:
+                    return v
         if not tm and q and abs(a) < MATE - 200 and ev(b, p) - 70 * d >= be:
             return ev(b, p) - 90 * d
     a0 = a
@@ -221,7 +235,8 @@ def sr(b, p, d, a, be, nc, pl):
                         HIST[(k0, pl)] = HIST.get((k0, pl), 0) + d * d
                     break
     if d > 0:
-        TT[key] = (d, 0 if a0 < bs < be else (1 if bs >= be else 2), bs, bm[0])
+        v = bs - pl if bs > MATE - 200 else bs + pl if bs < -MATE + 200 else bs
+        TT[key] = (d, 0 if a0 < bs < be else (1 if bs >= be else 2), v, bm[0])
     return bs
 
 
@@ -267,6 +282,103 @@ def best(b, p, nc, lim):
         except Out:
             break
     return bm, N
+
+
+
+# --- 3-piece knowledge: a king (and at most one man) against a lone king -----
+# Built once at startup by retrograde; the clock only starts at the first /game,
+# so the build costs wall time, not thinking time.
+EG = None
+
+
+def egt_build():
+    """0 unknown, 1 win for the strong side, 2 draw, 3 loss: value[i] with i =
+    stm*32768 + sk*1024 + ek*32 + m (m = our man, 31 for none)."""
+    N = 32768
+    v = bytearray(2 * N)
+    for it in R(60):
+        ch = 0
+        for stm in (1, -1):
+            for sk in R(32):
+                for ek in R(32):
+                    if ek == sk:
+                        continue
+                    for m in tuple(R(32)) + (31,):
+                        if m != 31 and (m == sk or m == ek):
+                            continue
+                        i = (0 if stm > 0 else N) + sk * 1024 + ek * 32 + m
+                        if v[i]:
+                            continue
+                        w = 0 if stm > 0 else 2
+                        b = [0] * 32
+                        b[sk] = 2 if stm > 0 else -2
+                        b[ek] = -2 if stm > 0 else 2
+                        if m != 31:
+                            b[m] = 1 if stm > 0 else -1
+                        bl = [x for x in b if x]
+                        ms = gen(b, stm)
+                        if not ms:
+                            v[i] = 1 if stm < 0 else 3          # to move and stuck
+                            ch = 1
+                            continue
+                        if stm > 0:
+                            best = 0
+                            for mv in ms:
+                                c = mv[0][-1]
+                                if m != 31 and c >= 28 and m == mv[0][0]:
+                                    best = 1                     # crowned: 2 kings win
+                                    break
+                                j = sk * 1024 + ek * 32 + (31 if m == 31 else m)
+                                # king step: track the king that moved
+                                if mv[0][0] == sk:
+                                    j = c * 1024 + ek * 32 + m
+                                else:
+                                    j = sk * 1024 + c * 32 + m
+                                if mv[1]:
+                                    j = j
+                                x = v[N + j] if False else v[j]
+                                if x == 3:
+                                    best = 1
+                                    break
+                                if x == 0:
+                                    best = max(best, 0)
+                                elif x == 2 and not best:
+                                    best = 2
+                            if best:
+                                v[i] = best
+                                ch = 1
+                        else:
+                            allw = 1
+                            lose = 0
+                            for mv in ms:
+                                c = mv[0][-1]
+                                if m != 31 and m == mv[0][0] and c < 4:
+                                    allw = 0                     # their man crowns
+                                    continue
+                                if mv[0][0] == sk:
+                                    j = c * 1024 + ek * 32 + m
+                                else:
+                                    j = sk * 1024 + c * 32 + m
+                                x = v[j]
+                                if x == 1:
+                                    lose = 1
+                                    break
+                                if x == 0:
+                                    allw = 0
+                            if lose:
+                                v[i] = 3
+                                ch = 1
+                            elif allw:
+                                v[i] = 1
+                                ch = 1
+                            elif v[i] == 0 and 0:
+                                pass
+        if not ch:
+            break
+    for i in R(2 * N):
+        if not v[i]:
+            v[i] = 2
+    return v
 
 
 M = {".": 0, "b": 1, "B": 2, "w": -1, "W": -2}
